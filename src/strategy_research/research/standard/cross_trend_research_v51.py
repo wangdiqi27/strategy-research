@@ -1,26 +1,19 @@
-"""cross_trend_research_v23 = v21 的窗口敏感性验证版（30 日窗口，与 v21 的 60 日三角定位）。
+"""cross_trend_research_v51 = v48 的 C2 方向修正：减仓旗→5日累计增仓旗 3%（用户 2026-11-29）。
 
-持仓期反手（通道反手 / 反转搏击反手，两处 elif 链首）要求新方向与 30 日收盘涨幅符号
-一致（TrendSignStat，channel_cum_ret 同语义、窗口 30；预热期 None=falsy 拦截）。
-依据（2026-11-27 事件级预检，v7 全 11 品种逐笔）：
-- jm 解剖：v7 相对 v4 的 -119 万 = 3 笔逆势反手全亏 + 大空单被反手打断的位移损害
-  （2024-12-17 空单 +4.75 即被反手，v4 同位 +33.3→+73.6 链）+ 后续追空磨损；
-- 窗口敏感性全扫描（20/30/40/50/60/75/90/120，2026-11-27）：30/40/50 与 20 同簇
-  （OOS 腿损 +16~23.7 万）；75/120 日 ps 毒反手漏网；{60, 90} 为可辩护区，
-  90 日事件级腿账略优（OOS -3.5 vs +2.3）——引擎级三角定位：v21(60)/v23(30)。
-- 本版为窗口验证版：若与 v21 引擎结果同簇，则 60 日选择稳健；若孤峰则降级处理。
-无持仓分支的开仓条件零改动（新仓入场不设门——v9 引擎级否决的教训）。
-血缘：复制自 cross_trend_research_v7。
+变更：TrendReversalFlagStat(required_flags=("C2","C3","C4"))——齐活判定去掉 C1 量比旗
+（近3日均量/近14日均量≥1.2）。依据两轮前置证据：
+1. 留一剔除预检（flag_necessity，freeze=10 口径）：去 C1 后信号 20→28、fwd20 中位
+   -0.37%→+0.72% 转正、胜率 50%→61%——四旗中唯一"去掉反而变好"的旗；
+2. 漏段归因：21 个零信号真反转段里 18 个因 C1 缺席（armed 新鲜度实验期间的发现）；
+   且考古口径 C1 与反转方向本就一致（真反转 vol_ratio 1.18 vs 1.02），作为扳机却在
+   边缘处系统性失灵——"方向对、扳机钝"。
+其余全同 v47（freeze=10/冷却20/回撤分位过滤并入信号定义/共享出场机器）。
+库侧：TrendReversalFlagStat 新增可选参数 required_flags（默认全四旗=历史行为不变）。
+血缘：复制自 cross_trend_research_v47。
 """
 
-"""cross_trend_research_v7 = v4 + 持仓期反转搏击反手（部署候选）。
-
-规则：通道开仓与反转搏击开仓同优先级；持仓期间任何平仓条件即平仓；
-持仓期间遇通道反向开仓条件或反转搏击开仓条件，均平仓后反向开仓。
-反转搏击口径 = v4（贴近极值 + 破 7 日通道 + 量仓门；反手止损 = 结构位小止损）。
-血缘：复制自 cross_trend_research_v4（= 原 v90，v85 流式复刻正典）。
-"""
 import re
+from collections import deque
 from time import perf_counter
 import traceback
 from datetime import time
@@ -43,7 +36,7 @@ from strategy_research.tool.data import BarDataManager
 from strategy_research.factor.cross_trend_streaming import (
     DailyStatManager, RangeBreakoutStat, EmaPackCrossStat, AtrStat, TrueGapStat,
     KLineStat, TrixStat, ExtremeWindowStat, IntradayStat, SarStat, CclStat,
-    ShortChannelStat, VolumeOITrendGateStat, TrendSignStat)
+    ShortChannelStat, TrendReversalFlagStat)
 from vnpy.trader.constant import Exchange
 from vnpy.trader.object import BarData
 
@@ -191,9 +184,8 @@ class TrixVptResearch(PandasBacktestingBaseV2):
         extreme = ExtremeWindowStat(self.extreme_lookback)
         sar = SarStat(self.sar_af_start, self.sar_af_step, self.sar_af_max)
         short_ch = ShortChannelStat()
-        gate = VolumeOITrendGateStat(self.reversal_prev_window, self.reversal_prev_base_window,
-                                     self.reversal_prev_vol_ratio_max, self.reversal_prev_oi_ratio_max)
-        trend_sign = TrendSignStat(30)  # 反手顺大势门：30 日收盘涨幅符号（窗口敏感性验证，对照 v21 的 60 日）
+        tbc = TrendReversalFlagStat(vol_th=1.2, vol_mode="ge", oi_mode="acc5", acc_th=0.03, rebound_atr=3.5, freeze=10,
+                                    required_flags=("C2", "C3", "C4"))  # 四旗制反转层（C2=增仓旗：方向修正，考古 oi5 |d|=0.73）
 
         # 保留与 trowel 策略同名的引用（交易逻辑可读）
         self.daily_stat_manager = manager
@@ -207,12 +199,17 @@ class TrixVptResearch(PandasBacktestingBaseV2):
         self.daily_price_extreme_window_stat = extreme
         self.daily_sar_stat = sar
         self.daily_short_channel_stat = short_ch
-        self.daily_volume_oi_gate_stat = gate
-        self.daily_trend_stat = trend_sign
+        self.daily_tbc_stat = tbc
+        # 回撤分位追踪（v46）：90 日收盘窗（摆动价）+ armed 段内收盘运行极值（极值价）
+        self._tbc_track_date = None
+        self._tbc_prev_close: float | None = None
+        self._tbc_close_win = deque(maxlen=90)
+        self._seg_ext_high: float | None = None
+        self._seg_ext_low: float | None = None
         self.intraday_stat: IntradayStat | None = None
 
         self.daily_stats = [atr, channel, ema, trix, ccl, true_gap, kline,
-                            extreme, sar, short_ch, gate, trend_sign]
+                            extreme, sar, short_ch, tbc]
         # 就绪判定 = v85 strict 绑定列（60 日滚动族；通道压缩不参与绑定，
         # 其预热期 None 的 falsy 对应研究版 NaN 比较的 False 伪影）
         self.readiness_checks = [
@@ -265,6 +262,48 @@ class TrixVptResearch(PandasBacktestingBaseV2):
         raise NotImplementedError("v90 使用流式指标管线，不调用 compute_indicators")
 
 
+    def _tbc_retrace_pos(self) -> float | None:
+        """入场回撤分位（v46）：0=贴极值(早) 1=回吐完整趋势(晚)。数据不足返回 None（不过滤）。
+
+        armed=+1：趋势 = 90日窗最低收盘(摆动) → 段内运行最高收盘(极值)；
+        armed=-1：趋势 = 90日窗最高收盘(摆动) → 段内运行最低收盘(极值)。
+        全收盘口径，与分析 3 一致。读引擎私有 _armed_flags 属研究层约定。
+        """
+        armed = (1 if 1 in self.daily_tbc_stat._armed_flags
+                 else (-1 if -1 in self.daily_tbc_stat._armed_flags else 0))
+        if armed == 0 or self._seg_ext_high is None or self._seg_ext_low is None:
+            return None
+        if len(self._tbc_close_win) == 0:
+            return None
+        E = self._tbc_prev_close
+        if armed == 1:
+            rng = self._seg_ext_high - min(self._tbc_close_win)
+            if rng <= 0:
+                return None
+            return (self._seg_ext_high - E) / rng
+        rng = max(self._tbc_close_win) - self._seg_ext_low
+        if rng <= 0:
+            return None
+        return (E - self._seg_ext_low) / rng
+
+    def _tbc_retrace_tracker_update(self, cur_trading_date, cur_close) -> None:
+        """日切推进：把上一交易日收盘入窗并更新段内运行极值（每根 bar 调用，幂等）。"""
+        if self._tbc_track_date != cur_trading_date:
+            self._tbc_track_date = cur_trading_date
+            if self._tbc_prev_close is not None:
+                self._tbc_close_win.append(self._tbc_prev_close)
+                armed = (1 if 1 in self.daily_tbc_stat._armed_flags
+                         else (-1 if -1 in self.daily_tbc_stat._armed_flags else 0))
+                if armed != 0:
+                    self._seg_ext_high = (self._tbc_prev_close if self._seg_ext_high is None
+                                          else max(self._seg_ext_high, self._tbc_prev_close))
+                    self._seg_ext_low = (self._tbc_prev_close if self._seg_ext_low is None
+                                         else min(self._seg_ext_low, self._tbc_prev_close))
+                else:
+                    self._seg_ext_high = None
+                    self._seg_ext_low = None
+        self._tbc_prev_close = cur_close
+
     def _trading_logic(self, bar: BarData, cur_trading_date) -> None:
         """单根 bar 的交易逻辑（与 v85 循环体逐字一致，数据源 = 流式统计状态）。
 
@@ -287,6 +326,8 @@ class TrixVptResearch(PandasBacktestingBaseV2):
 
         # 最新价更新
         cur_close = bar.close_price
+        # 回撤分位追踪（v46）：日切推进摆动窗/段内极值
+        self._tbc_retrace_tracker_update(cur_trading_date, cur_close)
 
         # 距极值入场过滤（前一日口径的 60 日高低点）：
         # 做多：距 60 日低点涨幅达到阈值 → 放弃追多；做空：距 60 日高点跌幅达到阈值 → 放弃追空
@@ -331,26 +372,16 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                 and self.daily_ema_pack_stat.ema_long_bear_days >= 3
                 and self.daily_sar_stat.sar_trend == -1
         )
-        retrace_distance_high = self.daily_price_extreme_window_stat.extreme_window_high - cur_close
-        ema_pack_can_open_short_condition = (
-                self.daily_sar_stat.sar_trend == -1
-                and retrace_distance_high <= self.reversal_retrace_atr_mult * cur_daily_atr_14
-                and cur_close < self.daily_short_channel_stat.short_channel_low
-                and cur_can_open_short
-                and cur_intraday_bar_index >= 30
-                and self.daily_volume_oi_gate_stat.gates_pass()
-        )
-
-        retrace_distance_low = cur_close - self.daily_price_extreme_window_stat.extreme_window_low
-        ema_pack_can_open_long_condition = (
-                self.daily_sar_stat.sar_trend == 1
-                and retrace_distance_low <= self.reversal_retrace_atr_mult * cur_daily_atr_14
-                and cur_close > self.daily_short_channel_stat.short_channel_high
-                and cur_can_open_long
-                and cur_intraday_bar_index >= 30
-                and self.daily_volume_oi_gate_stat.gates_pass()
-        )
-
+        # v47 回撤分位过滤并入信号定义：tbc 信号 = 四旗边沿 ∧ pos ≤ 0.5（pos 不可算不过滤）
+        tbc_long_raw = self.daily_tbc_stat.long_entry_today
+        tbc_short_raw = self.daily_tbc_stat.short_entry_today
+        if tbc_long_raw or tbc_short_raw:
+            tbc_pos = self._tbc_retrace_pos()
+            tbc_pass = tbc_pos is None or tbc_pos <= 0.5
+        else:
+            tbc_pass = True
+        tbc_can_open_long_condition = tbc_long_raw and tbc_pass
+        tbc_can_open_short_condition = tbc_short_raw and tbc_pass
         if cur_position is None or cur_position.volume == 0:
             """开仓检查"""
             has_memory = self.open_memory.get(cur_trading_date, False)
@@ -358,19 +389,14 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                 return  # （v85 循环语境为 continue：跳过本 bar 剩余逻辑）
 
             open_reason = ""
-            if channel_can_open_long_condition or ema_pack_can_open_long_condition:
-                """多头开仓"""
+            if channel_can_open_long_condition or tbc_can_open_long_condition:
+                """多头开仓（v91 通道压缩路径 + 四旗反转路径，平权）"""
                 if self.allow_trade_direction == BacktestingAllowTradeDirection.SHORT:
                     return  # （v85 循环语境为 continue：跳过本 bar 剩余逻辑）
 
-                # 通道压缩路径：止损 max(通道低点, 入场价 - 2*ATR)（v56 原口径）；
-                # 反转搏击路径：结构位小止损 = 近期低点 - N*tick（打穿结构位 = 反转失败即离场）
-                if channel_can_open_long_condition:
-                    stop_loss = max(cur_channel_low, cur_close - cur_daily_atr_14 * self.stop_loss_multiplier)
-                    open_reason = "channel_condition"
-                else:
-                    stop_loss = self.daily_short_channel_stat.short_channel_low - self.stop_loss_ticks * self.price_tick
-                    open_reason = "ema_condition"
+                # 止损统一通道口径：max(通道低点, 入场价 - 2*ATR)（v56 原口径；tbc/通道无差别）
+                stop_loss = max(cur_channel_low, cur_close - cur_daily_atr_14 * self.stop_loss_multiplier)
+                open_reason = "channel_condition" if channel_can_open_long_condition else "tbc_condition"
 
                 take_profit = cur_close + cur_daily_atr_14 * self.take_profit_multiplier
 
@@ -393,19 +419,14 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                 self.after_holding_low = cur_low
                 self.open_memory[cur_trading_date] = True
 
-            elif channel_can_open_short_condition or ema_pack_can_open_short_condition:
-                """空头开仓"""
+            elif channel_can_open_short_condition or tbc_can_open_short_condition:
+                """空头开仓（v91 通道压缩路径 + 四旗反转路径，平权）"""
                 if self.allow_trade_direction == BacktestingAllowTradeDirection.LONG:
                     return  # （v85 循环语境为 continue：跳过本 bar 剩余逻辑）
 
-                # 通道压缩路径：止损 min(通道高点, 入场价 + 2*ATR)（v56 原口径）；
-                # 反转搏击路径：结构位小止损 = 近期高点 + N*tick
-                if channel_can_open_short_condition:
-                    stop_loss = min(cur_channel_high, cur_close + cur_daily_atr_14 * self.stop_loss_multiplier)
-                    open_reason = "channel_condition"
-                else:
-                    stop_loss = self.daily_short_channel_stat.short_channel_high + self.stop_loss_ticks * self.price_tick
-                    open_reason = "ema_condition"
+                # 止损统一通道口径：min(通道高点, 入场价 + 2*ATR)（v56 原口径；tbc/通道无差别）
+                stop_loss = min(cur_channel_high, cur_close + cur_daily_atr_14 * self.stop_loss_multiplier)
+                open_reason = "channel_condition" if channel_can_open_short_condition else "tbc_condition"
 
                 take_profit = cur_close - cur_daily_atr_14 * self.take_profit_multiplier
 
@@ -450,12 +471,11 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                     # self.after_holding_high 已由逐 bar 数值追踪维护（v90）
                     adjust_stop_loss = max(cur_position.stop_loss, self.after_holding_high * 0.8)
 
-                if (channel_can_open_short_condition or ema_pack_can_open_short_condition) \
-                        and self.daily_trend_stat.trend_sign == -1:  # 反手顺大势门：仅顺势接回
+                if channel_can_open_short_condition or tbc_can_open_short_condition:
                     if channel_can_open_short_condition:
                         close_reason = '达到开空条件，平仓开空'
                     else:
-                        close_reason = '达到反转搏击开空条件，平仓开空'
+                        close_reason = '达到tbc开空条件，平仓开空'
                     is_reverse_open = True
                 elif cur_close <= cur_position.stop_loss:
                     close_reason = '止损'
@@ -518,12 +538,8 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                         if self.allow_trade_direction == BacktestingAllowTradeDirection.LONG:
                             return  # （v85 循环语境为 continue：跳过本 bar 剩余逻辑）
 
-                        if channel_can_open_short_condition:
-                            stop_loss = min(cur_channel_high, cur_close + cur_daily_atr_14 * self.stop_loss_multiplier)
-                            reverse_open_reason = "channel_condition"
-                        else:
-                            stop_loss = self.daily_short_channel_stat.short_channel_high + self.stop_loss_ticks * self.price_tick
-                            reverse_open_reason = "ema_condition"
+                        reverse_reason = "tbc_condition" if tbc_can_open_short_condition else "channel_condition"
+                        stop_loss = min(cur_channel_high, cur_close + cur_daily_atr_14 * self.stop_loss_multiplier)
                         take_profit = cur_close - cur_daily_atr_14 * self.take_profit_multiplier
                         reverse_contract_symbol, reverse_contract_close = self._get_next_major_contract_data(
                             cur_datetime
@@ -532,7 +548,7 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                             reverse_contract_symbol,
                             reverse_contract_close,
                             BacktestingDirection.SHORT,
-                            reverse_open_reason,
+                            reverse_reason,
                             cur_datetime,
                             cur_trading_date,
                             stop_loss,
@@ -551,12 +567,11 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                     # self.after_holding_low 已由逐 bar 数值追踪维护（v90）
                     adjust_stop_loss = min(cur_position.stop_loss, self.after_holding_low * 1.2)
 
-                if (channel_can_open_long_condition or ema_pack_can_open_long_condition) \
-                        and self.daily_trend_stat.trend_sign == 1:  # 反手顺大势门：仅顺势接回
+                if channel_can_open_long_condition or tbc_can_open_long_condition:
                     if channel_can_open_long_condition:
                         close_reason = '达到开多条件，平仓开多'
                     else:
-                        close_reason = '达到反转搏击开多条件，平仓开多'
+                        close_reason = '达到tbc开多条件，平仓开多'
                     is_reverse_open = True
                 elif cur_close >= cur_position.stop_loss:
                     close_reason = '止损'
@@ -627,12 +642,8 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                         if self.allow_trade_direction == BacktestingAllowTradeDirection.SHORT:
                             return  # （v85 循环语境为 continue：跳过本 bar 剩余逻辑）
 
-                        if channel_can_open_long_condition:
-                            stop_loss = max(cur_channel_low, cur_close - cur_daily_atr_14 * self.stop_loss_multiplier)
-                            reverse_open_reason = "channel_condition"
-                        else:
-                            stop_loss = self.daily_short_channel_stat.short_channel_low - self.stop_loss_ticks * self.price_tick
-                            reverse_open_reason = "ema_condition"
+                        reverse_reason = "tbc_condition" if tbc_can_open_long_condition else "channel_condition"
+                        stop_loss = max(cur_channel_low, cur_close - cur_daily_atr_14 * self.stop_loss_multiplier)
                         take_profit = cur_close + cur_daily_atr_14 * self.take_profit_multiplier
                         reverse_contract_symbol, reverse_contract_close = self._get_next_major_contract_data(
                             cur_datetime
@@ -641,7 +652,7 @@ class TrixVptResearch(PandasBacktestingBaseV2):
                             reverse_contract_symbol,
                             reverse_contract_close,
                             BacktestingDirection.LONG,
-                            reverse_open_reason,
+                            reverse_reason,
                             cur_datetime,
                             cur_trading_date,
                             stop_loss,

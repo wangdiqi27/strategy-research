@@ -22,6 +22,11 @@ Quant strategy research repo (Python 3.13, uv-managed, src layout). Chinese futu
 
 - **README.md is the research log**, not user docs: one section per strategy version (v1–v32) describing indicator/entry/exit changes and conclusions. When creating a new version script, add a matching README section. Mark abandoned versions "废弃" in README and suffix the filename `_deprecated` (e.g. `trix_vpt_research_v31_deprecated.py`); never delete old versions.
 - New strategy versions are typically copied from the closest ancestor version (README states the base version, e.g. "v30 基于 v28"); version number is parsed from the filename via regex in each script — the `vN` suffix is mandatory.
-- Factors/indicators (trix, MACD, ATR, channel compression, CCL, zigzag) go in `src/strategy_research/factor/`; strategy logic subclasses `PandasBacktestingBase` (src/strategy_research/backtesting/).
+- The new strategy research should inherit from `src/strategy_research/backtesting/pandas_backtesting_base_v2.py`
+- All technical indicators have been switched to streaming indicators from `src/strategy_research/factor/cross_trend_streaming.py`.
 - Whenever conducting strategy research for a new version, do not modify the original strategy file; instead, create a new file and add a new version number for iterative development.
 - The new strategy iteration will be based on strategies built on cross_trend_research, rather than the previous strategy files with the trix_vpt_research prefix. The technical indicators in the new strategy files have completely replaced pandas vectorized calculations with streaming calculations, making it easier to port to the trowel side.
+- When verifying whether a new strategy can run successfully, you only need to run one FG instrument.
+- All subsequent full backtests only need to test our CERT instrument list: FG, lc, ps, jm, ag, sc
+- In a strategy, regardless of whether a position is held, entry signals should be respected: if an opposite entry signal is issued while a position is held, close the position and open an opposite position.
+- Don’t add a condition to close the position after holding it for a fixed N days—that’s stupid.

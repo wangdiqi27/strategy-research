@@ -1641,7 +1641,12 @@ class TrendReversalFlagStat:
                  rebound_atr: float = 3.5,
                  valid_days: int = 5,
                  cooldown: int = 20,
-                 stop_atr_buffer: float = 0.5):
+                 stop_atr_buffer: float = 0.5,
+                 required_flags: tuple = ("C1", "C2", "C3", "C4"),
+                 acc_th: float = 0.03):
+        """required_flags（2026-11-29 新增，四旗必要性实验）：齐活判定所需旗集合，
+        默认全四旗=历史行为逐字节不变；如 ("C2","C3","C4") = 去量比旗（留一剔除预检：
+        去掉后信号+40%、胜率+11pp——量比旗为边缘处负资产）。"""
         self.net_atr_mult = net_atr_mult
         self.ratio_th = ratio_th
         self.window = window
@@ -1653,6 +1658,10 @@ class TrendReversalFlagStat:
         self.valid_days = valid_days
         self.cooldown = cooldown
         self.stop_atr_buffer = stop_atr_buffer
+        self._required = tuple(required_flags)
+        self.acc_th = acc_th  # oi_mode="acc5" 的 5 日累计增仓阈值（2026-11-29 新增：
+        # 特征考古 oi5 |d|=0.73 的兑现——真反转=5日增仓+5.7%（新钱对抗旧趋势），
+        # 单日减仓脉冲反相关（获利了结）；acc5 是 C2 的方向修正替换）
 
         self._sar = SarStat()
         self._atr = AtrStat(14)
@@ -1666,6 +1675,7 @@ class TrendReversalFlagStat:
         self._f2: deque = deque(maxlen=valid_days)
         self._f3: deque = deque(maxlen=valid_days)
         self._f4: deque = deque(maxlen=valid_days)
+        self._flag_deques = {"C1": self._f1, "C2": self._f2, "C3": self._f3, "C4": self._f4}
 
         self.long_entry_today: bool = False
         self.short_entry_today: bool = False
@@ -1729,6 +1739,10 @@ class TrendReversalFlagStat:
         elif self.oi_mode == "cum4":
             if len(self._ois) >= 4 and self._ois[-4] > 0:
                 c2 = (self._ois[-4] - oi) / self._ois[-4] >= 0.04
+        elif self.oi_mode == "acc5":
+            # 5 日累计增仓 ≥ acc_th（方向修正旗：新钱进场对抗旧趋势；考古 oi5 |d|=0.73）
+            if len(self._ois) >= 5 and self._ois[0] > 0:
+                c2 = (oi - self._ois[0]) / self._ois[0] >= self.acc_th
 
         # ---- C3 反弹幅度（当日 close + T-1 窗口与 ATR）----
         r_long = r_short = None
@@ -1749,8 +1763,7 @@ class TrendReversalFlagStat:
         self._f2.append(c2)
         self._f3.append(f3)
         self._f4.append(f4)
-        allf = (any(self._f1) and any(self._f2)
-                and any(self._f3) and any(self._f4))
+        allf = all(any(self._flag_deques[k]) for k in self._required)
 
         # ---- 翻真边沿 → 入场信号 ----
         if armed != 0:
