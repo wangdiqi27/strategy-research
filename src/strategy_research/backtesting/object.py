@@ -64,11 +64,15 @@ class BacktestingDailyEquityRecorder:
                 first_eq = yearly_data[-1]['final-equity']
 
             ret = (last_eq / first_eq) - 1 if first_eq != 0 else np.nan
+            # 年内最大回撤：年内自峰谷（每年重置 cummax，不带入上年峰值，
+            # 与全局 MDD 不重复计同一个 episode）
+            year_dd = group / group.cummax() - 1
             yearly_data.append({
                 'period': year,
                 'initial-equity': first_eq,
                 'final-equity': last_eq,
-                'return': ret
+                'return': ret,
+                'mdd': float(year_dd.min()),
             })
 
         # ============================================================
@@ -84,11 +88,14 @@ class BacktestingDailyEquityRecorder:
                 first_eq = half_data[-1]['final-equity']
 
             ret = (last_eq / first_eq) - 1 if first_eq != 0 else np.nan
+            # 半年内最大回撤（口径同年内 MDD：期内自峰谷）
+            half_dd = group / group.cummax() - 1
             half_data.append({
                 'period': label,
                 'initial-equity': first_eq,
                 'final-equity': last_eq,
                 'return': ret,
+                'mdd': float(half_dd.min()),
             })
 
         return yearly_data, half_data
@@ -105,6 +112,97 @@ class BacktestingDailyEquityRecorder:
         df['drawdown'] = (df['equity'] - df['cum_max']) / df['cum_max']
 
         return df
+
+    def calc_risk_metrics(self) -> dict:
+        """基于逐日权益曲线计算风险调整收益指标。
+
+        口径说明（全部基于交易日，年化系数 252）：
+        - 夏普比率：日收益率（首日无前日基准，剔除）均值/样本标准差 × √252，无风险利率 = 0；
+        - 索提诺比率：分母换为下行偏差 √mean(min(r, 0)²)，目标收益 = 0；
+        - 卡玛比率：年化收益（复利口径 (1+总收益)^(252/交易日数)−1）/ |最大回撤|；
+        - 最大回撤持续时间：最大回撤谷底所属回撤区间的 峰值日→修复日 交易日数，
+          期末仍未修复则计到窗口结束（dd_recovered=False）。
+        """
+        empty = dict(max_drawdown=0.0, max_drawdown_duration=0, dd_recovered=True,
+                     annual_return=0.0, sharpe_ratio=0.0, sortino_ratio=0.0, calmar_ratio=0.0)
+        df = self.get_all_daily_equity_as_df()
+        if df.empty:
+            return empty
+
+        equity = df["equity"].to_numpy()
+        drawdown = df["drawdown"].to_numpy()
+        max_drawdown = float(drawdown.min())
+
+        # 最大回撤持续时间（交易日）：谷底所属回撤区间的峰值日 → 修复日
+        trough_idx = int(np.argmin(drawdown))
+        peak_idx = int(np.argmax(equity[:trough_idx + 1]))
+        peak_equity = equity[peak_idx]
+        after = equity[trough_idx:]
+        recovered_mask = after >= peak_equity
+        if recovered_mask.any():
+            recover_idx = trough_idx + int(np.argmax(recovered_mask))
+            max_drawdown_duration = recover_idx - peak_idx
+            dd_recovered = True
+        else:
+            max_drawdown_duration = len(equity) - 1 - peak_idx
+            dd_recovered = False
+
+        # 日收益率（首日无前日基准，剔除）
+        ret = df["daily_return"].to_numpy()[1:]
+        n_days = len(ret)
+        if n_days == 0:
+            return dict(max_drawdown=max_drawdown, max_drawdown_duration=max_drawdown_duration,
+                        dd_recovered=dd_recovered, annual_return=0.0,
+                        sharpe_ratio=0.0, sortino_ratio=0.0, calmar_ratio=0.0)
+
+        mean_ret = float(ret.mean())
+        std_ret = float(ret.std(ddof=1))
+        sharpe_ratio = float(mean_ret / std_ret * np.sqrt(252)) if std_ret > 0 else float("inf")
+
+        downside = np.minimum(ret, 0.0)
+        downside_std = float(np.sqrt(np.mean(downside ** 2)))
+        sortino_ratio = float(mean_ret / downside_std * np.sqrt(252)) if downside_std > 0 else float("inf")
+
+        total_return = equity[-1] / self.initial_capital - 1
+        annual_return = -1.0 if 1 + total_return <= 0 else float((1 + total_return) ** (252 / n_days) - 1)
+        calmar_ratio = annual_return / abs(max_drawdown) if max_drawdown < 0 else float("inf")
+
+        return dict(max_drawdown=max_drawdown, max_drawdown_duration=max_drawdown_duration,
+                    dd_recovered=dd_recovered, annual_return=annual_return,
+                    sharpe_ratio=sharpe_ratio, sortino_ratio=sortino_ratio, calmar_ratio=calmar_ratio)
+
+    def calc_rolling_mdd(self, window: int = 252) -> dict:
+        """滚动窗口最大回撤分布（默认 252 交易日 ≈ 1 年）。
+
+        对每个长度为 window 的重叠滚动窗，计算**窗内自峰谷**的最大回撤
+        （窗内 cummax，与全局 cummax 无关——衡量"任意时点进场的最差一年体验"）。
+        返回分布摘要：最差 / 深尾 P10 / 中位 + 最差窗口截止日。
+        注意：重叠窗口高度自相关，分位数仅供粗读，勿当独立样本。
+        样本不足一个窗口时各项返回 None。
+        """
+        none_result = dict(rolling_1y_mdd_max=None, rolling_1y_mdd_p10=None,
+                           rolling_1y_mdd_median=None, rolling_1y_mdd_worst_end_date=None)
+        df = self.get_all_daily_equity_as_df()
+        if df.empty:
+            return none_result
+        equity = df["equity"].to_numpy()
+        dates = df["trading_date"].to_numpy()
+        n = len(equity)
+        if n < window:
+            return none_result
+
+        vals = np.empty(n - window + 1)
+        for i in range(len(vals)):
+            w = equity[i:i + window]
+            vals[i] = float((w / np.maximum.accumulate(w) - 1).min())
+
+        worst_i = int(np.argmin(vals))
+        return dict(
+            rolling_1y_mdd_max=float(vals.min()),
+            rolling_1y_mdd_p10=float(np.percentile(vals, 10)),
+            rolling_1y_mdd_median=float(np.median(vals)),
+            rolling_1y_mdd_worst_end_date=pd.Timestamp(dates[worst_i + window - 1]).date(),
+        )
 
 
 @dataclass
@@ -616,6 +714,17 @@ class BacktestingSummary:
     half_yearly_return_stat_list: list
     max_drawdown: float = 0.0
     max_drawdown_duration: int = 0
+    # 最大回撤期末是否已修复（False = 计到窗口结束仍未回到峰值）
+    dd_recovered: bool = True
+    annual_return: float = 0.0
+    sharpe_ratio: float = 0.0
+    sortino_ratio: float = 0.0
+    calmar_ratio: float = 0.0
+    # 滚动 1 年（252 交易日）窗内自峰谷 MDD 分布摘要；样本不足一个窗口时为 None
+    rolling_1y_mdd_max: float | None = None
+    rolling_1y_mdd_p10: float | None = None
+    rolling_1y_mdd_median: float | None = None
+    rolling_1y_mdd_worst_end_date: date | None = None
     # K 线的开始时间
     bar_start_date: date | None = None
     # K 线的结束时间
@@ -629,6 +738,16 @@ class BacktestingSummary:
         summary_dict = asdict(self.trade_stats)
         summary_dict["symbol"] = self.symbol
         summary_dict["max_drawdown"] = self.max_drawdown
+        summary_dict["max_drawdown_duration"] = self.max_drawdown_duration
+        summary_dict["dd_recovered"] = self.dd_recovered
+        summary_dict["annual_return"] = self.annual_return
+        summary_dict["sharpe_ratio"] = self.sharpe_ratio
+        summary_dict["sortino_ratio"] = self.sortino_ratio
+        summary_dict["calmar_ratio"] = self.calmar_ratio
+        summary_dict["rolling_1y_mdd_max"] = self.rolling_1y_mdd_max
+        summary_dict["rolling_1y_mdd_p10"] = self.rolling_1y_mdd_p10
+        summary_dict["rolling_1y_mdd_median"] = self.rolling_1y_mdd_median
+        summary_dict["rolling_1y_mdd_worst_end_date"] = self.rolling_1y_mdd_worst_end_date
         summary_dict["bar_start_date"] = self.bar_start_date
         summary_dict["bar_end_date"] = self.bar_end_date
         summary_dict["trading_start_date"] = self.trading_start_date
@@ -650,6 +769,7 @@ class BacktestingSummary:
                     f"  期初权益：{item['initial-equity']}",
                     f"  期末权益：{item['final-equity']}",
                     f"  收益率：{fmt_p(item['return'] * 100)}",
+                    f"  年内最大回撤：{fmt_p(item['mdd'] * 100)}",
                     ""
                 ]
             )
@@ -663,6 +783,7 @@ class BacktestingSummary:
                     f"  期初权益：{item['initial-equity']}",
                     f"  期末权益：{item['final-equity']}",
                     f"  收益率：{fmt_p(item['return'] * 100)}",
+                    f"  期内最大回撤：{fmt_p(item['mdd'] * 100)}",
                     ""
                 ]
             )
@@ -674,7 +795,28 @@ class BacktestingSummary:
             "=" * 60,
             str(self.trade_stats),
             "【最大回撤统计】",
-            f"  最大回撤 (Max DrawDown)  :  {fmt_p(self.max_drawdown * 100)}",
+            f"  最大回撤 (Max DrawDown)      :  {fmt_p(self.max_drawdown * 100)}",
+            f"  最大回撤持续 (DD Duration)   :  {self.max_drawdown_duration} 交易日"
+            f"{'（已修复）' if self.dd_recovered else '（未修复，计至窗口结束）'}",
+            "",
+            "【滚动窗口回撤统计（滚动 1 年 = 252 交易日，窗内自峰谷）】",
+        ]
+        if self.rolling_1y_mdd_max is None:
+            report.append("  样本不足一个滚动窗口")
+        else:
+            report.extend([
+                f"  最差 (Worst)                 :  {fmt_p(self.rolling_1y_mdd_max * 100)}"
+                f"（窗口截止 {self.rolling_1y_mdd_worst_end_date}）",
+                f"  深尾 P10 (10th Percentile)   :  {fmt_p(self.rolling_1y_mdd_p10 * 100)}",
+                f"  中位 (Median)                :  {fmt_p(self.rolling_1y_mdd_median * 100)}",
+            ])
+        report.extend([
+            "",
+            "【风险调整收益指标】",
+            f"  夏普比率 (Sharpe Ratio)      :  {self.sharpe_ratio:.2f}",
+            f"  索提诺比率 (Sortino Ratio)   :  {self.sortino_ratio:.2f}",
+            f"  卡玛比率 (Calmar Ratio)      :  {self.calmar_ratio:.2f}",
+            f"  年化收益率 (Annual Return)   :  {fmt_p(self.annual_return * 100)}",
             "",
             "【交易起止时间】",
             f"  K线开始时间             :  {self.bar_start_date}",
@@ -687,7 +829,7 @@ class BacktestingSummary:
             "【半个自然年收益统计】",
             half_yearly_stat_str,
             "=" * 60
-        ]
+        ])
         return "\n".join(report)
 
 
@@ -749,7 +891,7 @@ class BacktestingOverallStatistics:
                         "take_profit",
                         "stop_loss",
                     ]
-                    filter_trade_df = trade_df[columns]
+                    filter_trade_df = trade_df[columns].copy()
                     filter_trade_df['open_time'] = filter_trade_df['open_time'].dt.strftime('%Y-%m-%d %H:%M:%S')
                     filter_trade_df['close_time'] = filter_trade_df['close_time'].dt.strftime('%Y-%m-%d %H:%M:%S')
                     filter_trade_df.to_excel(writer,
@@ -795,6 +937,16 @@ class BacktestingOverallStatistics:
                 # "max_consecutive_loss",
                 # "max_consecutive_loss_pct",
                 "max_drawdown",
+                "max_drawdown_duration",
+                "dd_recovered",
+                "rolling_1y_mdd_max",
+                "rolling_1y_mdd_p10",
+                "rolling_1y_mdd_median",
+                "rolling_1y_mdd_worst_end_date",
+                "annual_return",
+                "sharpe_ratio",
+                "sortino_ratio",
+                "calmar_ratio",
                 "bar_start_date",
                 "bar_end_date",
                 "trading_start_date",
@@ -805,6 +957,10 @@ class BacktestingOverallStatistics:
                 "total_net_profit_pct",
                 # "max_consecutive_loss_pct",
                 "max_drawdown",
+                "rolling_1y_mdd_max",
+                "rolling_1y_mdd_p10",
+                "rolling_1y_mdd_median",
+                "annual_return",
             ]
             filter_summary_df = summary_df[columns]
             filter_summary_df.to_excel(writer,

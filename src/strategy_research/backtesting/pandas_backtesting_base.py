@@ -326,13 +326,23 @@ class PandasBacktestingBase(ABC):
 
     def get_backtesting_summary(self) -> BacktestingSummary:
         backtesting_trade_stat = self.get_trade_statistics()
-        daily_equity_statistics_df = self.get_all_daily_equity_as_df()
-        max_drawdown = daily_equity_statistics_df["drawdown"].min()
+        risk_metrics = self.account.daily_equity_recorder.calc_risk_metrics()
+        rolling_mdd = self.account.daily_equity_recorder.calc_rolling_mdd()
         yearly_return_stat_list, half_yearly_return_stat_list = self.get_period_return_stat()
 
         backtesting_summary = BacktestingSummary(symbol=self.symbol,
                                                  trade_stats=backtesting_trade_stat,
-                                                 max_drawdown=max_drawdown,
+                                                 max_drawdown=risk_metrics["max_drawdown"],
+                                                 max_drawdown_duration=risk_metrics["max_drawdown_duration"],
+                                                 dd_recovered=risk_metrics["dd_recovered"],
+                                                 annual_return=risk_metrics["annual_return"],
+                                                 sharpe_ratio=risk_metrics["sharpe_ratio"],
+                                                 sortino_ratio=risk_metrics["sortino_ratio"],
+                                                 calmar_ratio=risk_metrics["calmar_ratio"],
+                                                 rolling_1y_mdd_max=rolling_mdd["rolling_1y_mdd_max"],
+                                                 rolling_1y_mdd_p10=rolling_mdd["rolling_1y_mdd_p10"],
+                                                 rolling_1y_mdd_median=rolling_mdd["rolling_1y_mdd_median"],
+                                                 rolling_1y_mdd_worst_end_date=rolling_mdd["rolling_1y_mdd_worst_end_date"],
                                                  bar_start_date=self.bar_start_datetime,
                                                  bar_end_date=self.bar_end_datetime,
                                                  trading_start_date=self.trading_start_datetime,

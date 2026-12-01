@@ -38,3 +38,15 @@ G_BACKTEST_PRODUCT_LIST: list[str] = [
 
     'sc',  # 原油
 ]
+
+# OOS 样本外品种（overfit 检验域：从未参与任何版本迭代选型）
+# 依据 README_oos_archive_2026-11-26.md：SH 缺合约数据绕过、au 因尾部判据未入选；
+# 窗口与认证品种相同（2023-10 ~ 2026-07），合约缓存齐全。
+# 报告落 factor-report/cross_trend/oos/<version>/<direction>/（CERT 落 cert/）。
+G_OOS_BACKTEST_PRODUCT_LIST: list[str] = [
+    'sn',  # 锡（+84% 上行）
+    'cu',  # 铜（+55% 上行）
+    'nr',  # 20号胶（+30% 上行）
+    'zn',  # 锌（+16% 上行）
+    'SA',  # 纯碱（-33% 下行）
+]

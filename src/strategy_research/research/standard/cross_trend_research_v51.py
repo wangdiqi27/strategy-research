@@ -13,6 +13,7 @@
 """
 
 import re
+import sys
 from collections import deque
 from time import perf_counter
 import traceback
@@ -25,7 +26,7 @@ from pandas import DataFrame
 from plotly import graph_objects as go
 from plotly.subplots import make_subplots
 
-from strategy_research.config.backtesting import G_BACKTEST_PRODUCT_LIST
+from strategy_research.config.backtesting import G_BACKTEST_PRODUCT_LIST, G_OOS_BACKTEST_PRODUCT_LIST
 from strategy_research.config.figure import COLOR_BAR_UP, COLOR_BAR_DOWN, COLOR_WHITE, COLOR_YELLOW
 from strategy_research.backtesting.object import BacktestingDirection, BacktestingOverallStatistics, \
     BacktestingAllowTradeDirection
@@ -973,7 +974,8 @@ class TrixVptResearch(PandasBacktestingBaseV2):
 
 
 
-def test_jq(backtesting_allow_trade_direction: BacktestingAllowTradeDirection = BacktestingAllowTradeDirection.ALL):
+def test_jq(backtesting_allow_trade_direction: BacktestingAllowTradeDirection = BacktestingAllowTradeDirection.ALL,
+            backtest_domain: str = "cert"):
     pd.set_option('display.max_columns', None)
     current_file = Path(__file__)
     filename = current_file.stem
@@ -988,8 +990,13 @@ def test_jq(backtesting_allow_trade_direction: BacktestingAllowTradeDirection = 
     factor_name = "cross_trend"
     bar_period = "1m"
     initial_capital = 100_0000
-    backtest_product_list = G_BACKTEST_PRODUCT_LIST
-    report_factor_dir = Path(f"{report_root_dir}/{factor_name}/{version}/{backtesting_allow_trade_direction.value}")
+    if backtest_domain == "oos":
+        # OOS 样本外品种（从未参与版本选型，检验 CERT 过拟合）
+        backtest_product_list = G_OOS_BACKTEST_PRODUCT_LIST
+    else:
+        backtest_product_list = G_BACKTEST_PRODUCT_LIST
+    report_factor_dir = Path(
+        f"{report_root_dir}/{factor_name}/{backtest_domain}/{version}/{backtesting_allow_trade_direction.value}")
     report_factor_dir.mkdir(parents=True, exist_ok=True)
     backtesting_overall_stat = BacktestingOverallStatistics(
         factor_name,
@@ -1045,6 +1052,9 @@ def test_jq(backtesting_allow_trade_direction: BacktestingAllowTradeDirection = 
 
 
 if __name__ == '__main__':
-    test_jq(BacktestingAllowTradeDirection.ALL)
-    test_jq(BacktestingAllowTradeDirection.LONG)
-    test_jq(BacktestingAllowTradeDirection.SHORT)
+    # 用法：uv run python <script> [cert|oos]，缺省 cert
+    _domain = sys.argv[1].lower() if len(sys.argv) > 1 else "cert"
+    assert _domain in ("cert", "oos"), f"unknown domain: {_domain}"
+    test_jq(BacktestingAllowTradeDirection.ALL, _domain)
+    test_jq(BacktestingAllowTradeDirection.LONG, _domain)
+    test_jq(BacktestingAllowTradeDirection.SHORT, _domain)

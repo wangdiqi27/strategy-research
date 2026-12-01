@@ -2,10 +2,14 @@
 
 > **范围说明**：现存 5 个版本文件 `v1 / v5 / v6 / v7 / v51`（版本号 v1~v51 中其余 46 个
 > 已删，**判定档案移至 `README_versions_archive.md`**）。
-> **回测聚焦认证六品种 CERT = FG / lc / ag / sc / jm / ps**；OOS 调查存档见
-> `README_oos_archive_2026-11-26.md`；旧 trix_vpt 家族见 `research/standard/trix_vpt/`。
+> **回测分两域**：CERT 认证六品种（FG / lc / ag / sc / jm / ps，全程参与版本迭代选型 =
+> in-sample 开发集）落 `factor-report/cross_trend/cert/`；OOS 五品种（sn / cu / nr / zn / SA，
+> **从未参与选型**，专用于检验策略是否对 CERT 过拟合）落 `factor-report/cross_trend/oos/`。
+> 运行方式：`uv run python <版本脚本> [cert|oos]`（缺省 cert）。
+> OOS 调查历史存档见 `README_oos_archive_2026-11-26.md`；旧 trix_vpt 家族见
+> `research/standard/trix_vpt/`。
 > 家族约定：改代码逻辑或默认参数 → 一律新开版本文件，不原地修改认证版本；
-> 报告 factor_name = "cross_trend"，落 `factor-report/cross_trend/vN/<方向>/`。
+> 报告 factor_name = "cross_trend"。
 > **因子研究方法论见 `METHODOLOGY.md`**。
 > **当前状态**：部署候选 v6（501.6）vs v51（478.0）待拍板；SHORT/LONG 三方向回测已
 > 全部完成（见收益统计章）。
